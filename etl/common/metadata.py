@@ -100,3 +100,84 @@ def cdx_headers(path, encoding='cp1252'):
                                collation='UNVERIFIED', primary='UNVERIFIED', candidate='UNVERIFIED',
                                header_hex=raw.hex(), status='VERIFIED binary metadata; not native-engine certified'))
     return result, pages
+
+
+def memo_payload(stream, pointer, blocksize, size):
+    if not pointer:
+        return b''
+    offset = pointer * blocksize
+    if offset < 512:
+        raise ValueError('memo pointer overlaps header')
+    header = read_at(stream, offset, 8, size)
+    kind, length = struct.unpack('>II', header)
+    if kind not in {0, 1, 2}:
+        raise ValueError('unsupported memo kind')
+    return read_at(stream, offset + 8, length, size)
+
+
+def property_list(data):
+    result, offset = [], 0
+    while offset < len(data):
+        if len(data) - offset < 7:
+            raise ValueError(f'truncated DBC property at {offset}')
+        length, id_length = struct.unpack_from('<IH', data, offset)
+        if id_length < 1 or length < 6 + id_length or offset + length > len(data):
+            raise ValueError(f'invalid DBC property lengths at {offset}')
+        prop_id = int.from_bytes(data[offset + 6:offset + 6 + id_length], 'little')
+        value = data[offset + 6 + id_length:offset + length]
+        item = dict(id=prop_id, offset=offset, length=length, value_hex=value.hex(), meaning='UNVERIFIED')
+        if prop_id == 1:
+            item['meaning'] = 'table path only when owner object is Table'
+        if prop_id == 17:
+            item['meaning'] = 'primary/candidate indicator only when owner object is Index'
+        result.append(item)
+        offset += length
+    return result
+
+
+def companion(path, extension):
+    matches = [p for p in path.parent.iterdir() if p.stem.casefold() == path.stem.casefold()
+               and p.suffix.lower() == extension]
+    if len(matches) != 1:
+        raise ValueError(f'missing or ambiguous {extension} companion for {path.name}')
+    return matches[0]
+
+
+def dbc_objects(path):
+    table = DBF(str(path), raw=True, ignore_missing_memofile=True)
+    dct = companion(path, '.dct')
+    result = []
+    with dct.open('rb') as stream:
+        header = read_at(stream, 0, 512, dct.stat().st_size)
+        blocksize = struct.unpack_from('>H', header, 6)[0]
+        if not blocksize:
+            raise ValueError('zero DCT block size')
+        for deleted, records in [(False, table.records), (True, table.deleted)]:
+            for row in records:
+                pointer = struct.unpack('<I', row['PROPERTY'])[0]
+                payload = memo_payload(stream, pointer, blocksize, dct.stat().st_size)
+                result.append(dict(dbc=path.name, deleted=deleted,
+                                   object_id=struct.unpack('<i', row['OBJECTID'])[0],
+                                   parent_id=struct.unpack('<i', row['PARENTID'])[0],
+                                   object_type=row['OBJECTTYPE'].rstrip(b' \0').decode('ascii', 'strict'),
+                                   object_name=row['OBJECTNAME'].rstrip(b' \0').decode('cp1252', 'strict'),
+                                   property_pointer=pointer, properties=property_list(payload)))
+    return result
+
+
+def index_fields(expression, names):
+    known = {n.upper(): n for n in names}
+    text = re.sub(r'"[^"]*"|\'[^\']*\'', '', expression.upper())
+    return tuple(dict.fromkeys(known[w] for w in re.findall(r'\w+', text) if w in known))
+
+
+def base_path(path):
+    return PurePosixPath(path).with_suffix('').as_posix().casefold()
+
+
+def load_metadata(root):
+    meta = json.loads((root / 'phase2-final/metadata.json').read_bytes())
+    manifest = json.loads((root / 'phase3/manifest.json').read_bytes())
+    if {h['path']: h['after'] for h in meta['hashes']} != {f['path']: f['snapshot'] for f in manifest['files']}:
+        raise ValueError('Phase 2 and Phase 3 describe different source files')
+    return meta
