@@ -280,3 +280,134 @@ def assess_table(path, rel, companions, encoding):
     return result, fields, [dict(table=rel, field=fields[i]['name'], category=c, exception=e,
                                 affected_records=n, examples='REDACTED')
                             for (i, c, e), n in issues.items()]
+
+
+def library_probe(path, encoding):
+    result = dict(scope='first 10 active and first 10 deleted records; not a full-library certification',
+                  active_read=0, deleted_read=0)
+    try:
+        table = DBF(str(path), encoding=encoding, char_decode_errors='strict')
+        for label, records in [('active', table.records), ('deleted', table.deleted)]:
+            for _ in islice(records, 10):
+                result[f'{label}_read'] += 1
+        result['status'] = 'sample passed' if result['active_read'] + result['deleted_read'] else 'empty; unverified'
+    except Exception as exc:
+        result.update(status='failed', error=f'{type(exc).__name__}; source values redacted')
+    return result
+
+
+def run(source, output, encoding=None):
+    source, output = source.resolve(strict=True), output.resolve()
+    if not source.is_dir():
+        raise ValueError('source must be a directory')
+    if source == output or source in output.parents or output in source.parents:
+        raise ValueError('source and output must be separate, non-nested directories')
+    if output.exists():
+        raise ValueError('output must be a new directory; previous reports are never overwritten')
+    inventory, tables, fields, quality, missing, discovery_errors = [], [], [], [], [], []
+    paths = []
+    def walk_error(exc):
+        discovery_errors.append(dict(category='discovery_error', path=str(exc.filename),
+                                     exception=type(exc).__name__))
+    for parent, dirs, names in os.walk(source, followlinks=False, onerror=walk_error):
+        for name in list(dirs):
+            p = Path(parent) / name
+            if p.is_symlink() or p.is_junction():
+                discovery_errors.append(dict(path=str(p.relative_to(source)), category='link_skipped'))
+                dirs.remove(name)
+        for name in names:
+            path = Path(parent) / name
+            if path.is_symlink():
+                discovery_errors.append(dict(path=str(path.relative_to(source)), category='link_skipped'))
+            else:
+                paths.append(path)
+    groups = {}
+    for path in paths:
+        groups.setdefault((str(path.parent).casefold(), path.stem.casefold()), []).append(path)
+    for path in sorted(paths):
+        rel = path.relative_to(source).as_posix()
+        group = groups[(str(path.parent).casefold(), path.stem.casefold())]
+        database_group = [p for p in group if p.suffix.lower() in {'.dbf', '.dbc', '.fpt', '.cdx', '.dct', '.dcx', '.dbt', '.idx'}]
+        companions = [p.relative_to(source).as_posix() for p in database_group if p != path]
+        entry = dict(path=rel, filename=path.name, extension=path.suffix.lower(),
+                     companions=companions, associated_tables=[p.relative_to(source).as_posix()
+                     for p in database_group if p.suffix.lower() in {'.dbf', '.dbc'}],
+                     missing_companions=[], corruption_indicators=[])
+        inventory.append(entry)
+        try:
+            stat = path.stat()
+            entry.update(size=stat.st_size, modified_utc=datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
+                         sha256=digest(path), readable=True)
+        except OSError as exc:
+            entry.update(readable=False, error=type(exc).__name__)
+            continue
+        if path.suffix.lower() not in {'.dbf', '.dbc'}:
+            continue
+        print(f'Assessing {rel}', flush=True)
+        try:
+            table, fs, qs = assess_table(path, rel, companions, encoding)
+            table['unmodified_dbfread_probe'] = library_probe(path, table.get('encoding'))
+            tables.append(table)
+            fields.extend(fs)
+            quality.extend(qs)
+            expected = []
+            if table['memo_required']:
+                expected.append('.dct' if path.suffix.lower() == '.dbc' else '.fpt')
+            if table['table_flags'] & 1:
+                expected.append('.dcx' if path.suffix.lower() == '.dbc' else '.cdx')
+            for ext in expected:
+                matches = [p for p in database_group if p.suffix.lower() == ext]
+                if len(matches) != 1:
+                    item = dict(table=rel, expected_extension=ext, status='missing' if not matches else 'ambiguous')
+                    missing.append(item)
+                    entry['missing_companions'].append(item)
+            entry['corruption_indicators'] = table['errors']
+        except Exception as exc:
+            entry['corruption_indicators'].append(f'table parsing failed: {type(exc).__name__}')
+            tables.append(dict(path=rel, errors=[f'{type(exc).__name__}; values redacted'],
+                               limitations=['assessment incomplete'], library_values_compatible=False))
+    print('Verifying source checksums after assessment', flush=True)
+    for entry in inventory:
+        try:
+            entry['sha256_after'] = digest(source / entry['path'])
+            entry['unchanged'] = entry.get('sha256') == entry['sha256_after']
+        except OSError as exc:
+            entry.update(unchanged=False, verification_error=type(exc).__name__)
+    after_paths = {p.relative_to(source).as_posix() for p in source.rglob('*') if p.is_file() and not p.is_symlink()}
+    path_set_changed = after_paths != {e['path'] for e in inventory}
+    report = dict(created_utc=datetime.now(timezone.utc).isoformat(), source=str(source),
+                  python=sys.version, dbfread=dbfread.__version__, inventory=inventory, tables=tables,
+                  fields=fields, data_quality=quality, missing_files=missing, discovery_errors=discovery_errors,
+                  source_path_set_changed=path_set_changed, references=SOURCES,
+                  limitations=['Encoding semantic correctness requires application/user confirmation.',
+                               'CDX/DCX index metadata and DBC property blobs are not interpreted.',
+                               'Non-table files are inventoried and hashed, not semantically validated.',
+                               'Distinct counts use SHA-256 tokens and cap at 100000 active values per field.',
+                               'Duplicate row counts compare raw active record bytes, including memo pointers; capped at 100000 unique rows.',
+                               'No composite keys, relationships, orphan checks, or business balance checks inferred.',
+                               'Numeric/date extrema only; text and binary extrema omitted to avoid exposing data.',
+                               'Memo pointers/payload bounds checked; unreferenced blocks and index trees not validated.',
+                               'Per-file before/after hashes cannot prove an application-consistent snapshot.'])
+    return write_reports(report, output)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('source', type=Path)
+    parser.add_argument('--output', type=Path, required=True, help='new folder outside the source folder')
+    parser.add_argument('--encoding', help='code page to use instead of the table header value')
+    args = parser.parse_args()
+    try:
+        report = run(args.source, args.output, args.encoding)
+    except (OSError, ValueError) as exc:
+        parser.exit(1, f'Assessment failed: {exc}\n')
+    if not report['tables']:
+        return 2
+    return 0 if (not report['discovery_errors'] and not report['source_path_set_changed'] and
+                 not report['missing_files'] and all(e.get('unchanged') for e in report['inventory']) and
+                 all(t.get('counts_reconcile') and t.get('library_values_compatible') and not t['errors']
+                     for t in report['tables'])) else 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())
