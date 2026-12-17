@@ -1,0 +1,8 @@
+{
+  "reports": "reports",
+  "batch_size": 50000,
+  "retries": 2,
+  "database": "foxpro_rehearsal",
+  "package_sha256": "replace with the SHA-256 of phase4/package.json",
+  "proposal_sha256": "replace with the SHA-256 of phase7/proposal.sql"
+}
