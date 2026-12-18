@@ -6,8 +6,6 @@ Command-line tools that migrate a FoxPro database to PostgreSQL and check every 
 
 ![FoxPro to PostgreSQL pipeline from source assessment through reconciliation and release planning](docs/pipeline.png)
 
-[Editable draw.io diagram](docs/pipeline.drawio)
-
 Each step reads the output of earlier steps and writes a new folder under `reports/`.
 
 | Step | Command | Output |
